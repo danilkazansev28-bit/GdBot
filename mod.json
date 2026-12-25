@@ -1,0 +1,14 @@
+{
+  "geode": "6.1.0",
+  "gd": { "win": "2.2091" },
+  "id": "mylevel.solverbot",
+  "name": "Solver Bot",
+  "version": "v1.0.0",
+  "developer": "mylevel",
+  "description": "Finds inputs for your own editor levels. Uses noclip only where it finds no way.",
+  "settings": {
+    "speed": { "type": "int", "name": "Search speed", "default": 8, "min": 1, "max": 32 },
+    "tries": { "type": "int", "name": "Tries before noclip", "default": 300, "min": 20, "max": 5000 },
+    "step": { "type": "int", "name": "Input step (ticks)", "default": 4, "min": 1, "max": 12 }
+  }
+}
