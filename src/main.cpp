@@ -3,7 +3,8 @@
 #include <Geode/modify/GJBaseGameLayer.hpp>
 #include <Geode/modify/PauseLayer.hpp>
 #include <algorithm>
-#include <fstream>
+#include <sstream>
+#include <Geode/utils/file.hpp>
 #include <random>
 
 using namespace geode::prelude;
@@ -33,14 +34,20 @@ static auto macroPath(GJGameLevel* level) {
 }
 
 static void save(GJGameLevel* level) {
-    std::ofstream f(macroPath(level));
+    std::ostringstream f;
     f << g.step << ' ' << g.best.size() << ' ' << g.ghosts.size() << '\n';
     for (int v : g.best) f << v << ' ';
     for (auto& x : g.ghosts) f << '\n' << x.from << ' ' << x.to << ' ' << x.percent;
+
+    auto result = geode::utils::file::writeString(macroPath(level), f.str());
+    if (!result) geode::log::warn("Could not save the macro");
 }
 
 static bool load(GJGameLevel* level) {
-    std::ifstream f(macroPath(level));
+    auto result = geode::utils::file::readString(macroPath(level));
+    if (!result) return false;
+
+    std::istringstream f(std::move(result).unwrap());
     size_t n = 0, m = 0;
     if (!(f >> g.step >> n >> m)) return false;
     g.best.assign(n, 0);
@@ -229,9 +236,9 @@ class $modify(BotPause, PauseLayer) {
             button->setPosition({0.f, y});
             menu->addChild(button);
         };
-        add("Search", menu_selector(BotPause::onSearch), 35.f);
-        add("Replay", menu_selector(BotPause::onReplay), 0.f);
-        add("Stop", menu_selector(BotPause::onStop), -35.f);
+        add("Search", menu_selector(BotPause::onBotSearch), 35.f);
+        add("Replay", menu_selector(BotPause::onBotReplay), 0.f);
+        add("Stop", menu_selector(BotPause::onBotStop), -35.f);
         this->addChild(menu, 100);
     }
 
@@ -268,9 +275,9 @@ class $modify(BotPause, PauseLayer) {
         setSpeed(mode == BotMode::Search ? Mod::get()->getSettingValue<int64_t>("speed") : 1);
     }
 
-    void onSearch(CCObject*) { start(BotMode::Search); }
-    void onReplay(CCObject*) { start(BotMode::Replay); }
-    void onStop(CCObject*) {
+    void onBotSearch(CCObject*) { start(BotMode::Search); }
+    void onBotReplay(CCObject*) { start(BotMode::Replay); }
+    void onBotStop(CCObject*) {
         if (g.mode == BotMode::Search) save(PlayLayer::get()->m_level);
         stopBot();
         this->onResume(nullptr);
