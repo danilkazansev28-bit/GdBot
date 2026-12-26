@@ -1,33 +1,28 @@
 #include <Geode/Geode.hpp>
 #include <Geode/modify/PlayLayer.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
-#include <Geode/modify/PauseLayer.hpp>
 #include <Geode/utils/file.hpp>
-#include <algorithm>
-#include <chrono>
-#include <cmath>
-#include <cstdint>
-#include <sstream>
-#include <unordered_set>
+#include <Geode/utils/Keyboard.hpp>
 
 using namespace geode::prelude;
 
-enum class BotMode { Off, Search, Replay };
-struct Spot { int from, to; float percent; };   // участок с noclip
+enum class EdMode { Off, Edit, Play };
 
-constexpr int STEP = 2;        // решение каждые 2 тика (120 раз в секунду)
-
-struct Bot {
-    BotMode mode = BotMode::Off;
-    // на каждом шаге маска кнопок: бит 0 = игрок 1, бит 1 = игрок 2
-    std::vector<uint8_t> path, tried, best;
-    std::unordered_set<uint64_t> visited;     // состояния, которые уже проверены
-    std::vector<Spot> spots;
-    int step = 0, held = 0, wall = 0, since = 0, tries = 0, deathTick = 0, preciseWall = 0;
-    float wallPercent = 0.f;
-    bool precise = false, injecting = false, died = false, won = false, driving = false, used = false;
+struct Editor {
+    EdMode mode = EdMode::Off;
+    std::vector<uint8_t> held;          // по тику: бит 0 = игрок 1, бит 1 = игрок 2
+    int cursor = 0, block = 2, period = 6, slot = 1, player = 0, applied = 0, deadTick = -1;
+    bool noclip = false, dirty = false, injecting = false, rendering = false;
+    bool dead = false, won = false, flying = false, used = false;
+    std::string modeName = "CUBE";
+    std::vector<CCPoint> trail[2], lands, hits;
+    std::vector<bool> trailHeld[2];
+    std::vector<CCRect> boxes, cursorBoxes;
+    CCDrawNode* draw = nullptr;
     CCLabelBMFont* label = nullptr;
-} g;
+} ed;
+
+constexpr int BLOCKS[] = {1, 4, 12, 48, 240};   // шаг в тиках (240 тиков = 1 секунда)
 
 static int tickOf(GJBaseGameLayer* layer) {
     return static_cast<int>(layer->m_gameState.m_currentProgress);
@@ -37,335 +32,343 @@ static bool isPlay(GJBaseGameLayer* layer) {
     return static_cast<GJBaseGameLayer*>(PlayLayer::get()) == layer;
 }
 
-static uint64_t mix(uint64_t h, long long v) {
-    return (h ^ static_cast<uint64_t>(v)) * 1099511628211ull;
+static int heldAt(int t) {
+    return t >= 0 && t < static_cast<int>(ed.held.size()) ? ed.held[t] : 0;
 }
 
-static uint64_t addPlayer(uint64_t h, PlayerObject* p) {
-    float pos = g.precise ? 8.f : 1.f;
-    double vel = g.precise ? 50.0 : 4.0;
-    h = mix(h, std::llround(p->getPositionX() / 4.f));
-    h = mix(h, std::llround(p->getPositionY() * pos));
-    h = mix(h, std::llround(p->m_yVelocity * vel));
-    int flags = p->m_isUpsideDown | p->m_isShip << 1 | p->m_isBall << 2 | p->m_isBird << 3 |
-        p->m_isDart << 4 | p->m_isRobot << 5 | p->m_isSpider << 6 | p->m_isSwing << 7 |
-        p->m_isOnGround << 8;
-    h = mix(h, flags);
-    h = mix(h, std::llround(p->m_vehicleSize * 10));
-    return mix(h, std::llround(p->m_playerSpeed * 10));
-}
-
-static uint64_t stateKey(PlayLayer* pl, int step, int held) {
-    uint64_t h = mix(mix(1469598103934665603ull, step), held);
-    h = addPlayer(h, pl->m_player1);
-    if (pl->m_gameState.m_isDualMode) h = addPlayer(h, pl->m_player2);
-    return h;
+static void setRange(int from, int to, bool down) {
+    if (to > static_cast<int>(ed.held.size())) ed.held.resize(to, 0);
+    for (int t = std::max(0, from); t < to; t++) {
+        if (down) ed.held[t] |= 1 << ed.player;
+        else ed.held[t] &= ~(1 << ed.player);
+    }
 }
 
 static auto macroPath(GJGameLevel* level) {
-    return Mod::get()->getSaveDir() / (std::string(level->m_levelName) + ".path");
+    return Mod::get()->getSaveDir() /
+        fmt::format("{}_{}.macro2", std::string(level->m_levelName), ed.slot);
 }
 
 static void save(GJGameLevel* level) {
-    std::ostringstream out;
-    out << g.best.size() << ' ' << g.spots.size() << '\n';
-    for (int m : g.best) out << m << ' ';
-    for (auto& s : g.spots) out << '\n' << s.from << ' ' << s.to << ' ' << s.percent;
-    if (!geode::utils::file::writeString(macroPath(level), out.str()))
+    std::string out;
+    out.reserve(ed.held.size());
+    for (auto v : ed.held) out += static_cast<char>('0' + v);
+    if (!geode::utils::file::writeString(macroPath(level), out))
         geode::log::warn("could not save the macro");
 }
 
-static bool load(GJGameLevel* level) {
+static void load(GJGameLevel* level) {
+    ed.held.clear();
     auto result = geode::utils::file::readString(macroPath(level));
-    if (!result) return false;
-    std::istringstream in(std::move(result).unwrap());
-    size_t n = 0, m = 0;
-    if (!(in >> n >> m)) return false;
-    g.best.assign(n, 0);
-    g.spots.assign(m, {});
-    for (auto& v : g.best) {
-        int mask = 0;
-        in >> mask;
-        v = static_cast<uint8_t>(mask);
-    }
-    for (auto& s : g.spots) in >> s.from >> s.to >> s.percent;
-    return true;
+    if (!result) return;
+    for (char c : std::move(result).unwrap())
+        if (c >= '0' && c <= '3') ed.held.push_back(c - '0');
 }
 
 static void showLabel() {
-    if (!g.label) return;
+    if (!ed.label) return;
     std::string text;
-    if (g.mode != BotMode::Off) {
-        text = fmt::format("{}  tries {}  best {:.1f}%  noclip {}{}",
-            g.mode == BotMode::Search ? "SEARCH" : "REPLAY",
-            g.tries, g.wallPercent, g.spots.size(), g.precise ? "  precise" : "");
+    if (ed.mode == EdMode::Edit) {
+        text = fmt::format(
+            "MACRO {}   t={} ({:.2f}s)   {}   step {}   spam {}   noclip {}   player {}{}\n"
+            "{}\n"
+            "Left/Right move   Up hold+move   Down release+move   F spam   Q/E step   Z/X spam speed\n"
+            "R cut after cursor   N new   C noclip   1-3 macro   Tab player   Enter play   M exit",
+            ed.slot, ed.cursor, ed.cursor / 240.0, ed.modeName, BLOCKS[ed.block], ed.period,
+            ed.noclip ? "ON" : "off", ed.player + 1,
+            ed.deadTick >= 0 ? fmt::format("   DIES at t={}", ed.deadTick) : std::string(),
+            ed.flying ? "SPACE: turn point (hold/release from here)" : "SPACE: add or remove a click");
+    } else if (ed.mode == EdMode::Play) {
+        text = "PLAY   Enter or M = back to editor";
     }
-    g.label->setString(text.c_str());
+    ed.label->setString(text.c_str());
 }
 
-// начать перебор заново от самой дальней попытки
-static void restartFromBest() {
-    g.path = g.best;
-    g.tried.clear();
-    for (auto m : g.path) g.tried.push_back(1 << m);
-    g.visited.clear();
-    g.since = 0;
+static void drawRectLines(CCRect const& r, float width, ccColor4F color) {
+    CCPoint a = {r.getMinX(), r.getMinY()}, b = {r.getMaxX(), r.getMinY()};
+    CCPoint c = {r.getMaxX(), r.getMaxY()}, d = {r.getMinX(), r.getMaxY()};
+    ed.draw->drawSegment(a, b, width, color);
+    ed.draw->drawSegment(b, c, width, color);
+    ed.draw->drawSegment(c, d, width, color);
+    ed.draw->drawSegment(d, a, width, color);
 }
 
-// меняет самое позднее решение, где ещё остался непроверенный вариант
-static bool backtrack(int options) {
-    int window = g.precise ? 1440 : 480;               // тиков назад от стены
-    int floor = std::max(0, (g.wall - window) / STEP);
-    while (!g.path.empty()) {
-        int k = static_cast<int>(g.path.size()) - 1;
-        if (k < floor) return false;
-        int prev = k ? g.path[k - 1] : 0;
-        for (int c = 0; c < options; c++) {
-            int mask = prev ^ c;
-            if (g.tried[k] & (1 << mask)) continue;
-            g.path[k] = mask;
-            g.tried[k] |= 1 << mask;
-            return true;
-        }
-        g.path.pop_back();
-        g.tried.pop_back();
-    }
-    return false;
-}
-
-static void onDeath(PlayLayer* pl, int tick) {
-    g.tries++;
-    g.since++;
-    if (tick > g.wall + 2) {
-        g.wall = tick;
-        g.wallPercent = pl->getCurrentPercent();
-        g.best = g.path;
-        g.since = 0;
-        if (g.precise && tick > g.preciseWall + 480) {  // трудное место позади
-            g.precise = false;
-            g.visited.clear();
+static void redraw() {
+    if (!ed.draw) return;
+    ed.draw->clear();
+    for (int p = 0; p < 2; p++) {
+        for (size_t i = 1; i < ed.trail[p].size(); i++) {
+            // зелёный = кнопка зажата, белый = отпущена
+            ccColor4F color = ed.trailHeld[p][i] ? ccColor4F{0.2f, 1.f, 0.2f, 1.f}
+                                                 : ccColor4F{1.f, 1.f, 1.f, 0.9f};
+            ed.draw->drawSegment(ed.trail[p][i - 1], ed.trail[p][i], 0.8f, color);
         }
     }
-
-    int limit = Mod::get()->getSettingValue<int64_t>("tries") * 20;
-    int options = pl->m_level->m_twoPlayerMode ? 4 : 2;
-    if (g.since < limit && backtrack(options)) return;
-
-    if (!g.precise) {
-        // сначала ещё раз, точнее и с большим отступом назад
-        g.precise = true;
-        g.preciseWall = g.wall;
-    } else {
-        // варианты кончились и при точном поиске: noclip только здесь
-        if (!g.spots.empty() && g.wall - 4 <= g.spots.back().to + 8)
-            g.spots.back().to = g.wall + 12;
-        else
-            g.spots.push_back({g.wall - 4, g.wall + 12, g.wallPercent});
-        g.precise = false;
-        save(pl->m_level);
+    for (auto& r : ed.boxes) drawRectLines(r, 0.25f, {1.f, 1.f, 0.f, 0.45f});
+    for (auto& r : ed.cursorBoxes) drawRectLines(r, 0.9f, {0.f, 1.f, 1.f, 1.f});
+    for (auto& p : ed.lands)                      // место приземления
+        ed.draw->drawSegment({p.x - 8.f, p.y}, {p.x + 8.f, p.y}, 1.5f, {1.f, 0.6f, 0.f, 1.f});
+    for (auto& p : ed.hits) {                     // удар о препятствие
+        ed.draw->drawSegment({p.x - 9.f, p.y - 9.f}, {p.x + 9.f, p.y + 9.f}, 1.5f, {1.f, 0.f, 0.f, 1.f});
+        ed.draw->drawSegment({p.x - 9.f, p.y + 9.f}, {p.x + 9.f, p.y - 9.f}, 1.5f, {1.f, 0.f, 0.f, 1.f});
     }
-    restartFromBest();
 }
 
-static void stopBot(PlayLayer* pl) {
-    if (g.mode == BotMode::Search) save(pl->m_level);
-    g.mode = BotMode::Off;
+static void readMode(PlayerObject* p) {
+    ed.flying = p->m_isDart || p->m_isShip || p->m_isSwing;
+    ed.modeName = p->m_isDart ? "WAVE" : p->m_isShip ? "SHIP" : p->m_isSwing ? "SWING"
+        : p->m_isBall ? "BALL" : p->m_isBird ? "UFO" : p->m_isRobot ? "ROBOT"
+        : p->m_isSpider ? "SPIDER" : "CUBE";
+}
+
+// прогоняет уровень до нужного тика; record = запоминать траекторию
+static void simulate(PlayLayer* pl, int target, bool record) {
+    ed.dead = ed.won = false;
+    pl->resetLevelFromStart();
+    bool dual = false, ground[2] = {true, true};
+    for (int i = 0; i < target * 2 + 600 && tickOf(pl) < target; i++) {
+        pl->GJBaseGameLayer::update(1.f / 240.f);
+        if (record) {
+            dual = pl->m_gameState.m_isDualMode;
+            PlayerObject* players[] = {pl->m_player1, pl->m_player2};
+            for (int p = 0; p < (dual ? 2 : 1); p++) {
+                auto pos = players[p]->getPosition();
+                ed.trail[p].push_back(pos);
+                ed.trailHeld[p].push_back(ed.applied & (pl->m_level->m_twoPlayerMode ? 1 << p : 1));
+                bool now = players[p]->m_isOnGround;
+                if (now && !ground[p]) ed.lands.push_back({pos.x, players[p]->getObjectRect().getMinY()});
+                ground[p] = now;
+                if (i % 12 == 0) ed.boxes.push_back(players[p]->getObjectRect());
+            }
+        }
+        if (ed.dead || ed.won || pl->m_levelEndAnimationStarted) break;
+    }
+}
+
+static void render(PlayLayer* pl) {
+    ed.dirty = false;
+    ed.rendering = true;
+    for (int p = 0; p < 2; p++) {
+        ed.trail[p].clear();
+        ed.trailHeld[p].clear();
+    }
+    ed.boxes.clear();
+    ed.cursorBoxes.clear();
+    ed.lands.clear();
+    ed.hits.clear();
+    ed.deadTick = -1;
+
+    simulate(pl, ed.cursor + 720, true);          // траектория на 3 секунды вперёд
+    int stop = ed.deadTick >= 0 ? std::min(ed.cursor, ed.deadTick) : ed.cursor;
+    int dead = ed.deadTick;
+    auto hits = ed.hits;
+    simulate(pl, stop, false);                    // замираем на курсоре
+    ed.deadTick = dead;
+    ed.hits = hits;
+
+    readMode(pl->m_player1);
+    ed.cursorBoxes.push_back(pl->m_player1->getObjectRect());
+    if (pl->m_gameState.m_isDualMode) ed.cursorBoxes.push_back(pl->m_player2->getObjectRect());
+    ed.rendering = false;
+    FMODAudioEngine::sharedEngine()->stopAllMusic(false);
+    redraw();
     showLabel();
 }
 
-class $modify(BotGame, GJBaseGameLayer) {
+static void closeEditor(PlayLayer* pl) {
+    ed.mode = EdMode::Off;
+    if (ed.draw) ed.draw->clear();
+    showLabel();
+    pl->resetLevelFromStart();
+}
+
+static bool onKey(KeyboardInputData& data) {
+    auto pl = PlayLayer::get();
+    if (!pl || pl->m_isPaused || data.action == KeyboardInputData::Action::Release)
+        return ListenerResult::Propagate;
+
+    if (ed.mode == EdMode::Off) {
+        if (data.key != KEY_M) return ListenerResult::Propagate;
+        // только свои уровни из редактора
+        if (pl->m_level->m_levelType != GJLevelType::Editor ||
+            pl->m_isPracticeMode || pl->m_isPlatformer) return ListenerResult::Propagate;
+        ed.mode = EdMode::Edit;
+        ed.used = true;
+        ed.cursor = 0;
+        load(pl->m_level);
+        ed.dirty = true;
+        return ListenerResult::Stop;
+    }
+    if (ed.mode == EdMode::Play) {
+        if (data.key != KEY_Enter && data.key != KEY_M) return ListenerResult::Propagate;
+        ed.mode = EdMode::Edit;
+        ed.dirty = true;
+        return ListenerResult::Stop;
+    }
+
+    int step = BLOCKS[ed.block];
+    bool changed = false;
+    switch (data.key) {
+        case KEY_M: closeEditor(pl); return ListenerResult::Stop;
+        case KEY_Left: ed.cursor = std::max(0, ed.cursor - step); break;
+        case KEY_Right: ed.cursor += step; break;
+        case KEY_Up: setRange(ed.cursor, ed.cursor + step, true); ed.cursor += step; changed = true; break;
+        case KEY_Down: setRange(ed.cursor, ed.cursor + step, false); ed.cursor += step; changed = true; break;
+        case KEY_Space: {
+            int bit = 1 << ed.player;
+            if (ed.flying) {
+                // точка поворота: всё после курсора меняется на противоположное
+                if (static_cast<int>(ed.held.size()) < ed.cursor + 4800) ed.held.resize(ed.cursor + 4800, 0);
+                for (size_t t = ed.cursor; t < ed.held.size(); t++) ed.held[t] ^= bit;
+            } else if (heldAt(ed.cursor) & bit) {
+                int from = ed.cursor, to = ed.cursor;
+                while (heldAt(from - 1) & bit) from--;
+                while (heldAt(to) & bit) to++;
+                setRange(from, to, false);
+            } else {
+                setRange(ed.cursor, ed.cursor + 4, true);
+            }
+            changed = true;
+            break;
+        }
+        case KEY_F: {
+            int len = std::max(step, 48);
+            for (int t = 0; t < len; t++)
+                setRange(ed.cursor + t, ed.cursor + t + 1, (t / ed.period) % 2 == 0);
+            ed.cursor += len;
+            changed = true;
+            break;
+        }
+        case KEY_Q: ed.block = std::max(0, ed.block - 1); break;
+        case KEY_E: ed.block = std::min(4, ed.block + 1); break;
+        case KEY_Z: ed.period = std::max(1, ed.period - 1); break;
+        case KEY_X: ed.period = std::min(60, ed.period + 1); break;
+        case KEY_R:
+            if (static_cast<int>(ed.held.size()) > ed.cursor) ed.held.resize(ed.cursor);
+            changed = true;
+            break;
+        case KEY_N: ed.held.clear(); ed.cursor = 0; changed = true; break;
+        case KEY_C: ed.noclip = !ed.noclip; break;
+        case KEY_One: ed.slot = 1; load(pl->m_level); ed.cursor = 0; break;
+        case KEY_Two: ed.slot = 2; load(pl->m_level); ed.cursor = 0; break;
+        case KEY_Three: ed.slot = 3; load(pl->m_level); ed.cursor = 0; break;
+        case KEY_Tab: ed.player = pl->m_level->m_twoPlayerMode ? 1 - ed.player : 0; break;
+        case KEY_Enter:
+            ed.mode = EdMode::Play;
+            if (ed.draw) ed.draw->clear();
+            showLabel();
+            pl->resetLevelFromStart();
+            return ListenerResult::Stop;
+        default: return ListenerResult::Propagate;
+    }
+    if (changed) save(pl->m_level);              // сохраняется само
+    ed.dirty = true;
+    return ListenerResult::Stop;
+}
+
+$execute {
+    KeyboardInputEvent().listen(&onKey).leak();
+}
+
+class $modify(EdGame, GJBaseGameLayer) {
     void update(float dt) {
-        if (g.mode != BotMode::Search || g.driving || !isPlay(this))
+        if (ed.mode == EdMode::Off || ed.rendering || !isPlay(this))
             return GJBaseGameLayer::update(dt);
 
         auto pl = PlayLayer::get();
-        auto start = std::chrono::steady_clock::now();
-        g.driving = true;
-        // считаем как можно больше тиков за один кадр: картинка "зависает"
-        while (std::chrono::steady_clock::now() - start < std::chrono::milliseconds(100)) {
-            GJBaseGameLayer::update(1.f / 240.f);
-
-            if (g.won || pl->m_levelEndAnimationStarted) {
-                g.best = g.path;
-                g.wallPercent = 100.f;
-                save(pl->m_level);
-                g.mode = BotMode::Replay;            // нашли: сразу показываем
-                pl->resetLevelFromStart();
-                break;
-            }
-            if (g.died) {
-                onDeath(pl, g.deathTick);
-                pl->resetLevelFromStart();
-            }
+        if (ed.mode == EdMode::Edit) {
+            if (ed.dirty) render(pl);
+            return;                                // стоим на месте
         }
-        g.driving = false;
-        showLabel();
+        GJBaseGameLayer::update(dt);
+        if (ed.dead) {                             // при проигрывании врезался
+            ed.mode = EdMode::Edit;
+            ed.cursor = std::max(0, ed.deadTick - 48);
+            ed.dirty = true;
+        }
     }
 
     void processCommands(float dt, bool isHalfTick, bool isLastTick) {
         GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
-        if (g.mode == BotMode::Off || g.died || !isPlay(this)) return;
+        if (ed.mode == EdMode::Off || !isPlay(this)) return;
 
         auto pl = PlayLayer::get();
-        bool search = g.mode == BotMode::Search;
-        auto& path = search ? g.path : g.best;
-        int now = tickOf(this) / STEP;
-        while (g.step <= now) {
-            int k = g.step;
-            if (search && k >= static_cast<int>(path.size())) {
-                int prev = k ? path[k - 1] : 0;
-                if (!g.visited.insert(stateKey(pl, k, prev)).second) {
-                    g.died = true;              // тут уже были: эту ветку бросаем
-                    g.deathTick = tickOf(this);
-                    return;
-                }
-                path.push_back(prev);
-                g.tried.push_back(1 << prev);
-            }
-            g.step++;
+        int mask = heldAt(tickOf(this));
+        for (int p = 0; p < 2; p++) {
+            if (p == 1 && !pl->m_level->m_twoPlayerMode) break;
+            if (!((mask ^ ed.applied) & (1 << p))) continue;
+            ed.injecting = true;
+            this->handleButton(mask & (1 << p), 1, p == 0);
+            ed.injecting = false;
         }
-        if (path.empty()) return;
-
-        int mask = path[std::min(now, static_cast<int>(path.size()) - 1)];
-        for (int i = 0; i < 2; i++) {
-            if (!((mask ^ g.held) & (1 << i))) continue;
-            g.injecting = true;
-            this->handleButton(mask & (1 << i), 1, i == 0);
-            g.injecting = false;
-        }
-        g.held = mask;
+        ed.applied = mask;
     }
 
     void handleButton(bool down, int button, bool isPlayer1) {
-        // пока играет бот, твои нажатия не мешают
-        if (g.mode != BotMode::Off && !g.injecting && isPlay(this)) return;
+        if (ed.mode != EdMode::Off && !ed.injecting && isPlay(this)) return;
         GJBaseGameLayer::handleButton(down, button, isPlayer1);
     }
 };
 
-class $modify(BotPlay, PlayLayer) {
+class $modify(EdPlay, PlayLayer) {
     bool init(GJGameLevel* level, bool dontCreateObjects) {
-        g.mode = BotMode::Off;
-        g.used = false;
-        g.label = nullptr;
+        ed.mode = EdMode::Off;
+        ed.used = false;
+        ed.draw = nullptr;
+        ed.label = nullptr;
         if (!PlayLayer::init(level, dontCreateObjects)) return false;
 
-        auto size = CCDirector::get()->getWinSize();
-        g.label = CCLabelBMFont::create("", "bigFont.fnt");
-        g.label->setScale(0.35f);
-        g.label->setPosition({size.width / 2, size.height - 30});
-        this->addChild(g.label, 10000);
+        ed.draw = CCDrawNode::create();
+        m_objectLayer->addChild(ed.draw, 10000);
+        ed.label = CCLabelBMFont::create("", "chatFont.fnt");
+        ed.label->setScale(0.55f);
+        ed.label->setAnchorPoint({0.f, 1.f});
+        ed.label->setPosition({5.f, CCDirector::get()->getWinSize().height - 5.f});
+        this->addChild(ed.label, 10000);
         return true;
     }
 
     void resetLevel() {
         PlayLayer::resetLevel();
-        g.died = g.won = false;
-        g.step = g.held = 0;
-        if (g.used) m_isTestMode = true;             // прохождение не засчитывается
-        if (g.mode != BotMode::Off) {
+        ed.applied = 0;
+        ed.dead = false;
+        if (ed.used) m_isTestMode = true;          // прохождение не засчитывается
+        if (ed.mode != EdMode::Off) {
             m_player1->releaseAllButtons();
             m_player2->releaseAllButtons();
-            GameToolbox::fast_srand(1);              // одинаковые случайные триггеры
+            GameToolbox::fast_srand(1);
         }
-        showLabel();
     }
 
     void destroyPlayer(PlayerObject* player, GameObject* object) {
-        if (g.mode == BotMode::Off || object == m_anticheatSpike)
+        if (ed.mode == EdMode::Off || object == m_anticheatSpike)
             return PlayLayer::destroyPlayer(player, object);
 
-        int tick = tickOf(this);
-        for (auto& s : g.spots)
-            if (tick >= s.from && tick <= s.to) return;   // noclip
-
-        if (g.mode == BotMode::Search) {
-            if (!g.died) g.deathTick = tick;
-            g.died = true;
-        } else {
-            stopBot(this);                           // повтор разошёлся с уровнем
-            PlayLayer::destroyPlayer(player, object);
+        if (ed.noclip) {
+            if (ed.rendering && ed.hits.size() < 200) ed.hits.push_back(player->getPosition());
+            return;
         }
+        if (ed.dead) return;
+        ed.dead = true;
+        ed.deadTick = tickOf(this);
+        if (ed.rendering) ed.hits.push_back(player->getPosition());
     }
 
     void levelComplete() {
-        if (g.mode == BotMode::Search) {
-            g.won = true;
+        if (ed.rendering) {
+            ed.won = true;
             return;
         }
-        if (g.used) m_isTestMode = true;
-        g.mode = BotMode::Off;
+        if (ed.used) m_isTestMode = true;
+        ed.mode = EdMode::Off;
         showLabel();
         PlayLayer::levelComplete();
     }
 
     void onQuit() {
-        stopBot(this);
-        g.label = nullptr;
+        ed.mode = EdMode::Off;
+        ed.draw = nullptr;
+        ed.label = nullptr;
         PlayLayer::onQuit();
-    }
-};
-
-class $modify(BotPause, PauseLayer) {
-    void customSetup() {
-        PauseLayer::customSetup();
-        if (!PlayLayer::get()) return;
-
-        auto menu = CCMenu::create();
-        menu->setPosition({60.f, CCDirector::get()->getWinSize().height / 2});
-
-        auto add = [&](char const* name, SEL_MenuHandler callback, float y) {
-            auto sprite = ButtonSprite::create(name);
-            sprite->setScale(0.6f);
-            auto button = CCMenuItemSpriteExtra::create(sprite, this, callback);
-            button->setPosition({0.f, y});
-            menu->addChild(button);
-        };
-        add("Search", menu_selector(BotPause::onBotSearch), 35.f);
-        add("Replay", menu_selector(BotPause::onBotReplay), 0.f);
-        add("Stop", menu_selector(BotPause::onBotStop), -35.f);
-        this->addChild(menu, 100);
-    }
-
-    void startBot(BotMode mode) {
-        auto pl = PlayLayer::get();
-        // только свои уровни из редактора
-        if (pl->m_level->m_levelType != GJLevelType::Editor ||
-            pl->m_isPracticeMode || pl->m_isPlatformer) {
-            FLAlertLayer::create("Bot",
-                "Only your own editor levels, normal mode, not platformer.", "OK")->show();
-            return;
-        }
-
-        g.best.clear();
-        g.spots.clear();
-        bool found = load(pl->m_level);
-        if (mode == BotMode::Replay && !found) {
-            FLAlertLayer::create("Bot", "No macro yet. Press Search.", "OK")->show();
-            return;
-        }
-        if (mode == BotMode::Search) {
-            g.spots.clear();                 // уровень мог измениться
-            restartFromBest();
-        }
-
-        g.wall = g.tries = g.preciseWall = 0;
-        g.wallPercent = 0.f;
-        g.precise = false;
-        g.used = true;
-        g.mode = mode;
-
-        this->onResume(nullptr);
-        pl->resetLevelFromStart();
-        if (mode == BotMode::Search) FMODAudioEngine::sharedEngine()->stopAllMusic(false);
-    }
-
-    void onBotSearch(CCObject*) { startBot(BotMode::Search); }
-    void onBotReplay(CCObject*) { startBot(BotMode::Replay); }
-    void onBotStop(CCObject*) {
-        auto pl = PlayLayer::get();
-        stopBot(pl);
-        this->onResume(nullptr);
-        pl->resetLevelFromStart();
     }
 };
